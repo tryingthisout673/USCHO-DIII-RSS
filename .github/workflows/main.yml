@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Iterable
+
+import requests
+from bs4 import BeautifulSoup
+
+
+SCOREBOARD_URL = "https://www.uscho.com/gameday/division-iii-men/2026-02-06"
+SITE_ROOT = "https://www.uscho.com"
+STATE_PATH = "state.json"
+FEED_PATH = "feed.xml"
+
+
+@dataclass(frozen=True)
+class Game:
+    title: str               # "Skidmore vs Middlebury"
+    status: str              # "Final", "3rd 12:34", "7:00 ET", etc.
+    scoreline: str           # "Skidmore 2, Middlebury 1"
+    link: str | None         # optional per-game link
+    stable_id: str           # stable identifier for the matchup (not the score)
+
+
+def fetch_html(url: str) -> str:
+    # Be a good citizen: identify yourself. If USCHO blocks bots, consider caching + slower frequency.
+    headers = {
+        "User-Agent": "KyleLancto-RSS/1.0 (personal use; contact: you@example.com)",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    r = requests.get(url, headers=headers, timeout=30)
+    r.raise_for_status()
+    return r.text
+
+
+def normalize_space(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_games(html: str) -> list[Game]:
+    """
+    This parser is intentionally defensive because different USCHO pages can vary
+    and some parts may be rendered/templated.
+
+    You will likely need to tweak the CSS selectors once you inspect the page HTML.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+
+    # Strategy A: look for obvious repeated "game" containers
+    # (You may need to change this selector after viewing the page source.)
+    candidate_blocks = soup.select("[class*='game'], [class*='matchup'], li, article, div")
+
+    games: list[Game] = []
+    seen = set()
+
+    for blk in candidate_blocks:
+        text = normalize_space(blk.get_text(" ", strip=True))
+        if not text:
+            continue
+
+        # Heuristics: a scoreboard line usually contains two team-ish chunks and at least one number.
+        if sum(ch.isdigit() for ch in text) < 1:
+            continue
+
+        # Try to find team names + score snippets.
+        # This is deliberately simple; you can tighten it with real selectors once you inspect markup.
+        # Example patterns we can recognize:
+        #   "Team A 2 Team B 1 Final"
+        #   "Team A at Team B 7:00 ET"
+        m = re.search(r"(.+?)\s(\d+)\s+(.+?)\s(\d+)\s+(Final|OT|SO|[1-3](?:st|nd|rd).+)$", text)
+        if m:
+            team_a, a, team_b, b, tail = m.groups()
+            title = f"{normalize_space(team_a)} vs {normalize_space(team_b)}"
+            status = normalize_space(tail)
+            scoreline = f"{normalize_space(team_a)} {a}, {normalize_space(team_b)} {b}"
+        else:
+            # fallback: treat as scheduled/in-progress without clear two scores
+            # Try to pull a time/status token like "ET", "CT", "Final", "OT", etc.
+            status = "Update"
+            status_m = re.search(r"(Final|OT|SO|\d{1,2}:\d{2}\s*(?:ET|CT|MT|PT)|\d:\d{2}\s*(?:ET|CT|MT|PT))", text)
+            if status_m:
+                status = status_m.group(1)
+
+            # crude title guess
+            # common separators: "vs", "at"
+            if " vs " in text.lower():
+                parts = re.split(r"\bvs\.?\b", text, flags=re.IGNORECASE, maxsplit=1)
+            elif " at " in text.lower():
+                parts = re.split(r"\bat\b", text, flags=re.IGNORECASE, maxsplit=1)
+            else:
+                continue
+
+            team_a = normalize_space(parts[0])
+            team_b = normalize_space(parts[1])
+            title = f"{team_a} vs {team_b}"
+            scoreline = normalize_space(text)
+
+        # optional: see if block contains a per-game link (often /gameday/.../game-####/)
+        link = None
+        a_tag = blk.find("a", href=True)
+        if a_tag and a_tag["href"]:
+            href = a_tag["href"]
+            if href.startswith("/"):
+                href = SITE_ROOT + href
+            if href.startswith("http"):
+                link = href
+
+        # stable id should not change as score changes; base it on title + link without numbers
+        stable_basis = (title + "|" + (link or "")).lower()
+        stable_id = hashlib.sha256(stable_basis.encode("utf-8")).hexdigest()[:24]
+
+        # de-dupe
+        key = (stable_id, scoreline, status)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        games.append(Game(title=title, status=status, scoreline=scoreline, link=link, stable_id=stable_id))
+
+    # If this comes back empty, it usually means the page is JS-rendered or your selectors need tuning.
+    return games
+
+
+def load_state() -> dict:
+    if not os.path.exists(STATE_PATH):
+        return {}
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+
+
+def rfc3339_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def xml_escape(s: str) -> str:
+    return (s.replace("&", "&amp;")
+             .replace("<", "&lt;")
+             .replace(">", "&gt;")
+             .replace('"', "&quot;")
+             .replace("'", "&apos;"))
+
+
+def write_rss(games: Iterable[Game], state: dict) -> None:
+    """
+    Each game becomes an item. The GUID changes when score/status changes,
+    so readers see a fresh item as the night progresses.
+    """
+    now = rfc3339_now()
+
+    items_xml = []
+    for g in games:
+        # content hash (changes as score/status changes)
+        content_sig = hashlib.sha256(f"{g.scoreline}|{g.status}".encode("utf-8")).hexdigest()[:16]
+        guid = f"{g.stable_id}:{content_sig}"
+
+        # Only emit an item if it's different from last seen for this game
+        prev = state.get(g.stable_id)
+        current = {"scoreline": g.scoreline, "status": g.status, "guid": guid}
+        if prev == current:
+            continue
+        state[g.stable_id] = current
+
+        link = g.link or SCOREBOARD_URL
+        description = f"{g.scoreline} — {g.status}"
+
+        items_xml.append(f"""
+    <item>
+      <title>{xml_escape(g.title)} — {xml_escape(g.status)}</title>
+      <link>{xml_escape(link)}</link>
+      <guid isPermaLink="false">{xml_escape(guid)}</guid>
+      <pubDate>{xml_escape(now)}</pubDate>
+      <description>{xml_escape(description)}</description>
+    </item>""".rstrip())
+
+    rss = f"""<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0">
+  <channel>
+    <title>USCHO D-III Men — Live Score Updates (2026-02-06)</title>
+    <link>{xml_escape(SCOREBOARD_URL)}</link>
+    <description>Auto-generated RSS of score/status changes from USCHO GameDay.</description>
+    <lastBuildDate>{xml_escape(now)}</lastBuildDate>
+{os.linesep.join(items_xml) if items_xml else "    <!-- No changes since last build -->"}
+  </channel>
+</rss>
+"""
+
+    with open(FEED_PATH, "w", encoding="utf-8") as f:
+        f.write(rss)
+
+
+def main() -> None:
+    html = fetch_html(SCOREBOARD_URL)
+    games = parse_games(html)
+
+    if not games:
+        # Common reason: JS-rendered page or bot gating.
+        # Next step: inspect HTML response saved locally and adjust selectors,
+        # or switch to a JSON endpoint if the site has one.
+        raise SystemExit(
+            "Parsed 0 games. Inspect the fetched HTML and tighten parse_games() selectors."
+        )
+
+    state = load_state()
+    write_rss(games, state)
+    save_state(state)
+    print(f"Wrote {FEED_PATH} with {len(games)} parsed games (changes-only).")
+
+
+if __name__ == "__main__":
+    main()
